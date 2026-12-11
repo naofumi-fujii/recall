@@ -2,8 +2,9 @@ use arboard::Clipboard;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -67,6 +68,21 @@ fn get_data_dir() -> PathBuf {
 
 fn get_history_path() -> PathBuf {
     get_data_dir().join("clipboard_history.jsonl")
+}
+
+/// Takes the single-instance lock and returns the open file that holds it.
+/// Fails with `WouldBlock` when another instance holds the lock. The file must be
+/// private to the user (never in a shared directory such as /tmp), or another local
+/// user could hold the lock and stop the app from starting.
+/// The kernel releases the lock when the process ends, so the file is never deleted.
+fn acquire_instance_lock(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_EXLOCK | libc::O_NONBLOCK)
+        .open(path)
 }
 
 fn save_entry(entry: &ClipboardEntry) -> std::io::Result<()> {
@@ -524,14 +540,24 @@ fn start_hotkey_listener(_app_handle: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Keep the lock file open until the process ends
+    let _instance_lock = match acquire_instance_lock(&get_data_dir().join("instance.lock")) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+            // Don't show window on second instance launch
+            // Window should only be shown via Option key double-tap
+            std::process::exit(0);
+        }
+        Err(e) => {
+            log::error!("Failed to lock instance, launching normally: {}", e);
+            None
+        }
+    };
+
     let running = Arc::new(AtomicBool::new(true));
     let running_clone = running.clone();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
-            // Don't show window on second instance launch
-            // Window should only be shown via Option key double-tap
-        }))
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![
             get_history,
@@ -587,6 +613,7 @@ pub fn run() {
 mod tests {
     use super::*;
     use objc2_foundation::NSString;
+    use std::os::unix::fs::PermissionsExt;
 
     /// Puts text and the given extra types on a private pasteboard, so the
     /// user's clipboard is not touched, and returns the marker check's result.
@@ -613,5 +640,27 @@ mod tests {
     fn ordinary_text_is_recorded() {
         assert!(!marked_with(&[]));
         assert!(!marked_with(&["public.html"]));
+    }
+
+    #[test]
+    fn instance_lock_is_exclusive_private_and_released_on_close() {
+        // Next to the test binary, so the test stays inside the build directory
+        let path = std::env::current_exe()
+            .unwrap()
+            .with_extension("instance.lock");
+        let _ = fs::remove_file(&path);
+
+        let lock = acquire_instance_lock(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            acquire_instance_lock(&path).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        drop(lock);
+        assert!(acquire_instance_lock(&path).is_ok());
+
+        let _ = fs::remove_file(&path);
     }
 }
