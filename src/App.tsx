@@ -45,6 +45,19 @@ const SORT_LABELS: Record<SortOrder, string> = {
   "content-desc": "内容: 降順 (Z→A)",
 };
 
+// Longest text put in the one-line .history-content of a row. Far more than one
+// line can show, so the cut is normally hidden behind the CSS ellipsis.
+const PREVIEW_CHARS = 5000;
+
+// Longest text put in the .history-tooltip of the hovered row. Equal to
+// MAX_ENTRY_BYTES in src-tauri/src/lib.rs, and a string never has more UTF-16
+// units than UTF-8 bytes, so only larger entries saved by older versions are cut.
+const TOOLTIP_CHARS = 1024 * 1024;
+
+// Cuts text for display only (src/App.tsx). Copying always uses the full content.
+const preview = (text: string, maxChars: number) =>
+  text.length > maxChars ? `${text.slice(0, maxChars)}…` : text;
+
 const ThemeIcon = ({ theme }: { theme: Theme }) => {
   const iconProps = { size: 16, strokeWidth: 2 };
   switch (theme) {
@@ -77,6 +90,9 @@ function App() {
   const [maxEntries, setMaxEntries] = useState<number>(100);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number>(0);
+  // Row under the pointer, the only one whose tooltip is in the DOM. Separate from
+  // selectedIndex, which also moves with the keyboard and on clipboard-changed.
+  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const [query, setQuery] = useState<string>("");
   const [version, setVersion] = useState<string>("");
   const [showClearConfirm, setShowClearConfirm] = useState<boolean>(false);
@@ -445,7 +461,11 @@ function App() {
               }}
               className={`history-item ${copiedIndex === index ? "copied" : ""} ${selectedIndex === index ? "selected" : ""} ${entry.pinned ? "pinned" : ""}`}
               onClick={() => handleCopy(entry.content, index)}
-              onMouseEnter={() => setSelectedIndex(index)}
+              onMouseEnter={() => {
+                setSelectedIndex(index);
+                setHoveredIndex(index);
+              }}
+              onMouseLeave={() => setHoveredIndex(null)}
             >
               <input
                 type="checkbox"
@@ -455,8 +475,14 @@ function App() {
                 onChange={() => {}}
                 title={entry.pinned ? "Unpin" : "Pin"}
               />
-              <span className="history-content">{entry.content}</span>
-              <div className="history-tooltip">{entry.content}</div>
+              <span className="history-content">
+                {preview(entry.content, PREVIEW_CHARS)}
+              </span>
+              {hoveredIndex === index && (
+                <div className="history-tooltip">
+                  {preview(entry.content, TOOLTIP_CHARS)}
+                </div>
+              )}
             </div>
           ))
         )}
