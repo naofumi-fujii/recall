@@ -39,7 +39,14 @@ pub struct HistoryResponse {
 }
 
 const MAX_HISTORY_ENTRIES: usize = 200;
+/// Longest clipboard text that is stored. Longer text is left out of the history.
+const MAX_ENTRY_BYTES: usize = 1024 * 1024;
+/// Total text size of all unpinned entries. Pinned entries are not counted.
+const MAX_UNPINNED_BYTES: usize = 10 * 1024 * 1024;
 const DOUBLE_TAP_THRESHOLD_MS: u128 = 400;
+
+/// Held by write_history, because every write uses the same temporary file.
+static HISTORY_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Pasteboard types that apps such as password managers add to ask clipboard
 /// history tools not to record an item. See http://nspasteboard.org
@@ -126,21 +133,101 @@ fn save_entry(entry: &ClipboardEntry) -> std::io::Result<()> {
         history.sort_by_key(|a| a.timestamp);
     }
 
+    limit_unpinned_bytes(&mut history);
+
     save_history(&history)
 }
 
+/// Drops unpinned entries until their text fits in MAX_UNPINNED_BYTES.
+/// The largest entries go first (the older one on a tie), so that a few large
+/// copies cannot push out the many small ones. The newest unpinned entry stays,
+/// unless it is over MAX_ENTRY_BYTES (written by a version without that limit).
+fn limit_unpinned_bytes(history: &mut Vec<ClipboardEntry>) {
+    let mut total: usize = history
+        .iter()
+        .filter(|e| !e.pinned)
+        .map(|e| e.content.len())
+        .sum();
+    if total <= MAX_UNPINNED_BYTES {
+        return;
+    }
+
+    let newest = history.iter().rposition(|e| !e.pinned);
+    let mut candidates: Vec<(usize, usize)> = history
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| !e.pinned && (Some(*i) != newest || e.content.len() > MAX_ENTRY_BYTES))
+        .map(|(i, e)| (i, e.content.len()))
+        .collect();
+    // The sort is stable, so entries of the same size stay oldest first
+    candidates.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+
+    let mut keep = vec![true; history.len()];
+    for (i, size) in candidates {
+        if total <= MAX_UNPINNED_BYTES {
+            break;
+        }
+        keep[i] = false;
+        total -= size;
+    }
+
+    let mut keep = keep.into_iter();
+    history.retain(|_| keep.next().unwrap_or(true));
+}
+
 fn save_history(history: &[ClipboardEntry]) -> std::io::Result<()> {
-    let path = get_history_path();
+    write_history(&get_history_path(), history)
+}
+
+/// Replaces the history file in one step: writes a temporary file beside it and
+/// renames that over it, so that a failed write (for example on a full disk)
+/// leaves the saved history as it was.
+fn write_history(path: &Path, history: &[ClipboardEntry]) -> std::io::Result<()> {
+    let _guard = HISTORY_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // If the history file is a symlink, replace the file it points to, not the link
+    let target = fs::canonicalize(path)
+        .or_else(|_| fs::read_link(path).map(|link| path.with_file_name(link)))
+        .unwrap_or_else(|_| path.to_path_buf());
+
+    // Opened for writing so that a read-only history file is still an error
+    let permissions = match OpenOptions::new().write(true).open(&target) {
+        Ok(current) => Some(current.metadata()?.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let temp = target.with_extension("jsonl.tmp");
+    let result =
+        write_temp_history(&temp, permissions, history).and_then(|_| fs::rename(&temp, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Writes the temporary file of write_history. The permissions of the current
+/// history file are set before any clipboard text is in the new one.
+fn write_temp_history(
+    temp: &Path,
+    permissions: Option<fs::Permissions>,
+    history: &[ClipboardEntry],
+) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(&path)?;
+        .open(temp)?;
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
     for e in history {
         let json = serde_json::to_string(e)?;
         writeln!(file, "{}", json)?;
     }
-    Ok(())
+    file.sync_all()
 }
 
 fn load_history() -> Vec<ClipboardEntry> {
@@ -160,6 +247,8 @@ fn load_history() -> Vec<ClipboardEntry> {
 #[tauri::command]
 fn get_history() -> HistoryResponse {
     let mut history = load_history();
+    // The file may come from a version without the size limit
+    limit_unpinned_bytes(&mut history);
     history.reverse();
     HistoryResponse {
         entries: history,
@@ -273,7 +362,11 @@ fn start_clipboard_monitor(app_handle: AppHandle, running: Arc<AtomicBool>) {
                     None => true,
                 };
 
-                if is_new && !current.is_empty() && is_recordable(&mut clipboard, &current) {
+                if current.len() > MAX_ENTRY_BYTES {
+                    // Not stored, and not kept in memory either. Forgetting the last
+                    // text means that copying it again after this counts as new.
+                    last_content = None;
+                } else if is_new && !current.is_empty() && is_recordable(&mut clipboard, &current) {
                     let entry = ClipboardEntry {
                         timestamp: Local::now(),
                         content: current.clone(),
@@ -613,7 +706,115 @@ pub fn run() {
 mod tests {
     use super::*;
     use objc2_foundation::NSString;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    /// Makes an entry of `size` bytes: the label, filled up with dashes.
+    fn entry(label: &str, size: usize, pinned: bool) -> ClipboardEntry {
+        ClipboardEntry {
+            timestamp: Local::now(),
+            content: label.to_string() + &"-".repeat(size - label.len()),
+            pinned,
+        }
+    }
+
+    /// Returns the labels that were given to entry(), in history order.
+    fn labels(history: &[ClipboardEntry]) -> Vec<&str> {
+        history
+            .iter()
+            .map(|e| e.content.trim_end_matches('-'))
+            .collect()
+    }
+
+    #[test]
+    fn large_copies_do_not_push_out_small_or_pinned_entries() {
+        let mut history = vec![
+            entry("small", 100, false),
+            entry("pinned", 2 * 1024 * 1024, true),
+            entry("medium", 47_000, false),
+        ];
+        for i in 0..12 {
+            history.push(entry(&format!("big{i}"), 1024 * 1024, false));
+            limit_unpinned_bytes(&mut history);
+        }
+
+        assert_eq!(
+            labels(&history),
+            [
+                "small", "pinned", "medium", "big3", "big4", "big5", "big6", "big7", "big8",
+                "big9", "big10", "big11"
+            ]
+        );
+    }
+
+    #[test]
+    fn newest_entry_is_kept_even_when_it_is_the_largest() {
+        let mut history: Vec<_> = (0..20)
+            .map(|i| entry(&format!("old{i}"), 512 * 1024, false))
+            .collect();
+        history.push(entry("new", 1024 * 1024, false));
+
+        limit_unpinned_bytes(&mut history);
+
+        assert_eq!(history.len(), 19);
+        assert_eq!(labels(&history)[0], "old2");
+        assert_eq!(labels(&history)[18], "new");
+    }
+
+    #[test]
+    fn oversized_newest_entry_from_an_older_version_is_dropped() {
+        let mut history = vec![
+            entry("small", 100, false),
+            entry("huge", 11 * 1024 * 1024, false),
+        ];
+
+        limit_unpinned_bytes(&mut history);
+
+        assert_eq!(labels(&history), ["small"]);
+    }
+
+    /// Makes an empty folder for one test, so that no test touches the real history.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("recall-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_write_leaves_the_saved_history_as_it_was() {
+        let dir = test_dir("failed-write");
+        let path = dir.join("clipboard_history.jsonl");
+        fs::write(&path, "saved\n").unwrap();
+        // A folder in the place of the temporary file makes the write fail
+        fs::create_dir(dir.join("clipboard_history.jsonl.tmp")).unwrap();
+
+        assert!(write_history(&path, &[entry("new", 10, false)]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "saved\n");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_replaces_the_linked_file_and_keeps_its_permissions() {
+        let dir = test_dir("linked-write");
+        let file = dir.join("real.jsonl");
+        let link = dir.join("clipboard_history.jsonl");
+        fs::write(&file, "saved\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("real.jsonl", &link).unwrap();
+
+        write_history(&link, &[entry("new", 10, false)]).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert!(fs::read_to_string(&file).unwrap().contains("new-------"));
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Puts text and the given extra types on a private pasteboard, so the
     /// user's clipboard is not touched, and returns the marker check's result.
