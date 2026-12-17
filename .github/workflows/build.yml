@@ -74,3 +74,20 @@ jobs:
 
       - name: Run Rust tests
         run: cd src-tauri && cargo test --verbose
+
+  # Merge Dependabot PRs once lint and build have both passed
+  dependabot-automerge:
+    needs: [lint, build]
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Merge the pull request
+        run: gh pr merge --merge --match-head-commit "$HEAD_SHA" "$PR_URL"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
