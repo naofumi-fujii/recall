@@ -11,6 +11,15 @@ on:
           - patch
           - minor
           - major
+  # Weekly patch release on Sunday 09:17 JST (00:17 UTC), after the Saturday
+  # 07:00 JST Dependabot run in .github/dependabot.yml has had time to merge
+  schedule:
+    - cron: '17 0 * * 0'
+
+# Keep manual and scheduled releases from bumping the version at the same time
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,7 +28,64 @@ permissions:
   contents: write
 
 jobs:
+  # Decides whether to release. Manual runs always release; scheduled runs
+  # release only when the app changed since the latest release tag.
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.changes.outputs.release }}
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check for app changes since the latest release
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" != "schedule" ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAG=$(git describe --tags --abbrev=0 --match 'v*')
+
+          # Files changed since $TAG, leaving out version bump commits made by
+          # scripts/release.sh and paths that do not affect the app bundle
+          CHANGED=$(git log "$TAG"..HEAD --no-merges \
+              --invert-grep --grep='^Update version to ' \
+              --format= --name-only \
+            | sort -u \
+            | grep -vE '^(\.github/|scripts/release\.sh$|LICENSE$|lefthook\.yml$|(.*/)?\.gitignore$|.*\.md$)' \
+            || true)
+
+          {
+            echo "## Changes since $TAG"
+            echo
+            if [[ -n "$CHANGED" ]]; then
+              echo "Releasing a patch version because these files changed:"
+              echo
+              echo '```'
+              echo "$CHANGED"
+              echo '```'
+            else
+              echo "No app changes. Skipping the release."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ -n "$CHANGED" ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+
   release:
+    needs: check
+    if: needs.check.outputs.release == 'true'
     runs-on: macos-latest
 
     steps:
@@ -52,7 +118,10 @@ jobs:
 
       - name: Update version and create tag
         id: version
-        run: ./scripts/release.sh ${{ inputs.bump }}
+        env:
+          # Scheduled runs have no inputs and always release a patch version
+          BUMP: ${{ inputs.bump || 'patch' }}
+        run: ./scripts/release.sh "$BUMP"
 
       - name: Build Tauri app (x86_64)
         run: npm run tauri build -- --target x86_64-apple-darwin
