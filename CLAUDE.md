@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Recall is a macOS menu bar clipboard history manager built with Tauri v2. It monitors the system clipboard, stores history entries in a local JSONL file, and provides a Spotlight-like popup UI triggered by double-tapping the Option key.
+Recall is a clipboard history manager for macOS built with Tauri v2. It monitors the system clipboard, stores history entries in a local JSONL file, and provides a Spotlight-like popup UI triggered by double-tapping the Option key. It runs in the background with a Dock icon; it has no menu bar icon, and that is intended.
 
 ## Development Commands
 
