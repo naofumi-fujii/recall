@@ -52,6 +52,12 @@ npm install
 npm run tauri dev
 ```
 
+The app icon is drawn in `src-tauri/icons/icon.svg`. After editing it, regenerate the other files in that directory:
+
+```bash
+npm run tauri icon src-tauri/icons/icon.svg
+```
+
 ## Data Storage
 
 History location: `~/Library/Application Support/recall/clipboard_history.jsonl`

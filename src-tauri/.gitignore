@@ -2,3 +2,8 @@
 # will have compiled files and executables
 /target/
 /gen/schemas
+
+# `tauri icon` also writes these, but the app is macOS only
+/icons/64x64.png
+/icons/android/
+/icons/ios/
