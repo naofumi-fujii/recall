@@ -1,6 +1,6 @@
 {
   "name": "recall",
-  "version": "2.1.30",
+  "version": "2.2.0",
   "description": "A clipboard history manager for macOS.",
   "type": "module",
   "scripts": {
