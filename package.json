@@ -1,7 +1,7 @@
 {
   "name": "recall",
   "version": "2.1.30",
-  "description": "A macOS menu bar clipboard history manager.",
+  "description": "A clipboard history manager for macOS.",
   "type": "module",
   "scripts": {
     "dev": "vite",

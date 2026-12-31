@@ -1,15 +1,14 @@
 # Recall
 
-A macOS menu bar clipboard history manager built with Tauri 2.
+A clipboard history manager for macOS, built with Tauri 2.
 
 ## Features
 
 - **Clipboard Monitoring**: Automatically detects and saves clipboard changes (polling every 500ms)
-- **Menu Bar App**: Runs quietly in the menu bar as a background application
+- **Background App**: Keeps running after you close the window, with an icon in the Dock and none in the menu bar
 - **Quick Access**: Double-tap the Option key to instantly open the history window
 - **Search**: Filter clipboard history with real-time search
 - **Theme Support**: System, Light, and Dark themes
-- **Auto Launch**: Option to start automatically at login
 - **Persistent Storage**: History saved in JSONL format (max 100 entries)
 - **Duplicate Removal**: Automatically removes duplicates, keeping the most recent
 
@@ -38,18 +37,27 @@ The app bundle is created at `src-tauri/target/release/bundle/macos/Recall.app`.
 
 ## Usage
 
-1. Launch Recall - a clipboard icon appears in the menu bar
+1. Launch Recall - its icon appears in the Dock, and it starts recording without opening a window
 2. Copy text as usual - it's automatically saved to history
-3. Double-tap the **Option** key to open the history window
+3. Double-tap the **Option** key, or click the Dock icon, to open the history window
 4. Click any entry to copy it back to clipboard (window closes automatically)
 5. Use the search box to filter entries
-6. Right-click the tray icon for options (Clear History, Auto Launch, Quit)
+6. Click the trash button in the history window to clear the history (pinned entries are kept)
+7. To quit, right-click the Dock icon and choose **Quit**, or press **Cmd+Q** while the window is open
+
+To start Recall at login, add it in **System Settings > General > Login Items**.
 
 ## Development
 
 ```bash
 npm install
 npm run tauri dev
+```
+
+The app icon is drawn in `src-tauri/icons/icon.svg`. After editing it, regenerate the other files in that directory:
+
+```bash
+npm run tauri icon src-tauri/icons/icon.svg
 ```
 
 ## Data Storage
